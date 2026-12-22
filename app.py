@@ -1,11 +1,18 @@
-import os
 import io
+import os
+import re
 import json
+import time
 import base64
 import requests
 import streamlit as st
 from PIL import Image
 from pydantic import BaseModel, Field
+
+DEFAULT_MODELS = [
+    "nvidia/nemotron-3.5-super-vl:free",
+    "openrouter/free",
+]
 
 
 class CardExtractResult(BaseModel):
@@ -23,9 +30,9 @@ class CardExtractResult(BaseModel):
 
 def _image_to_data_url(image: Image.Image) -> str:
     img = image.convert("RGB")
-    img.thumbnail((1280, 1280))
+    img.thumbnail((1400, 1400))
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=85)
+    img.save(buf, format="JPEG", quality=88)
     b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
     return f"data:image/jpeg;base64,{b64}"
 
@@ -42,64 +49,133 @@ def _extract_json_object(text: str) -> dict:
     return json.loads(text)
 
 
-def extract_card_from_image(
-    image: Image.Image, api_key: str, model: str
+def _post_openrouter_with_retry(payload: dict, api_key: str, max_retries: int = 2) -> dict:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://share.streamlit.io",
+        "X-Title": "cn-card-calc",
+    }
+    last_err = None
+    for attempt in range(max_retries + 1):
+        resp = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers=headers,
+            json=payload,
+            timeout=45,
+        )
+        if resp.status_code in (429, 502, 503, 504):
+            last_err = requests.HTTPError(
+                f"{resp.status_code} {resp.reason}: {resp.text[:180]}",
+                response=resp,
+            )
+            if attempt < max_retries:
+                time.sleep(1.2 * (2**attempt))
+                continue
+            raise last_err
+        resp.raise_for_status()
+        return resp.json()
+    raise last_err
+
+
+def parse_text_fallback(note_text: str, current: CardExtractResult) -> CardExtractResult:
+    """免 AI 兜底：從貼入嘅文字／PriceCharting 複製內容抽出價格與年份。"""
+    def find_price(labels: list[str]) -> float | None:
+        for lbl in labels:
+            m = re.search(
+                rf"{lbl}\s*[:：=]?\s*(?:US\$|HK\$|¥|\$)?\s*([0-9]+(?:\.[0-9]+)?)",
+                note_text,
+                flags=re.IGNORECASE,
+            )
+            if m:
+                return float(m.group(1))
+        return None
+
+    year_match = re.search(r"\b(199\d|20[0-2]\d)\b", note_text)
+    card_year = int(year_match.group(1)) if year_match else current.card_year
+
+    ask = find_price(["ask", "開價", "raw", "ungraded", "裸卡"])
+    p10 = find_price(["psa\s*10", "10"])
+    p9 = find_price(["psa\s*9", "9"])
+    p8 = find_price(["psa\s*8", "8"])
+    p7 = find_price(["psa\s*7", "7"])
+
+    first_line = next((ln.strip() for ln in note_text.splitlines() if ln.strip()), current.card_name)
+    card_name = first_line[:60] if len(note_text.strip()) > 0 else current.card_name
+
+    tier = current.suggested_tier
+    if "10+" in note_text:
+        tier = "10+"
+    elif re.search(r"唔到\s*10|below\s*10|9\s*分", note_text, flags=re.IGNORECASE):
+        tier = "below_10"
+
+    return CardExtractResult(
+        card_name=card_name,
+        card_year=card_year,
+        language="JPN" if re.search(r"jpn|日版|[\u3040-\u30ff]", note_text, re.I) else current.language,
+        raw_ask_usd=ask if ask is not None else current.raw_ask_usd,
+        psa10_usd=p10 if p10 is not None else current.psa10_usd,
+        psa9_usd=p9 if p9 is not None else current.psa9_usd,
+        psa8_usd=p8 if p8 is not None else current.psa8_usd,
+        psa7_usd=p7 if p7 is not None else current.psa7_usd,
+        suggested_tier=tier,
+        visual_note="已用免 AI 文字拆解填入，請核對數值。",
+    )
+
+
+def assistant_extract(
+    user_text: str,
+    image: Image.Image | None,
+    api_key: str,
+    model: str,
+    current: CardExtractResult,
 ) -> CardExtractResult:
     if not api_key:
-        return CardExtractResult(
-            card_name="PIKACHU 095/DP-P (示範)",
-            card_year=2008,
-            language="JPN",
-            raw_ask_usd=25.0,
-            psa10_usd=600.0,
-            psa9_usd=140.0,
-            psa8_usd=90.0,
-            psa7_usd=65.0,
-            suggested_tier="10",
-            visual_note="未填 OPENROUTER_API_KEY，現為示範數值。",
-        )
+        return parse_text_fallback(user_text, current)
 
-    data_url = _image_to_data_url(image)
     prompt = (
-        "分析呢張卡牌相片或報價截圖，只回傳 JSON（唔好加額外解釋），包含以下欄位："
+        "你是卡牌買入分析助手。根據用戶提供嘅文字／卡號／PriceCharting 資訊同可選截圖，"
+        "只回傳 JSON（唔好加額外解釋），包含欄位："
         "card_name (字串), card_year (整數), language (JPN/ENG/OTHER), "
         "raw_ask_usd (數值), psa10_usd (數值), psa9_usd (數值), psa8_usd (數值), psa7_usd (數值), "
-        "suggested_tier ('10+' 或 '10' 或 'below_10'), visual_note (一句簡短備註)。"
+        "suggested_tier ('10+' 或 '10' 或 'below_10'), visual_note (一句簡短分析備註)。"
         "搵唔到嘅價格填 0。"
     )
 
-    resp = requests.post(
-        "https://openrouter.ai/api/v1/chat/completions",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://share.streamlit.io",
-            "X-Title": "cn-card-calc",
-        },
-        json={
-            "model": model or "openrouter/free",
-            "messages": [
+    content_parts = [{"type": "text", "text": f"{prompt}\n\n用戶輸入：\n{user_text or '（未填文字）'}"}]
+    if image is not None:
+        content_parts.append({"type": "image_url", "image_url": {"url": _image_to_data_url(image)}})
+
+    candidates = []
+    for m in [model.strip() if model else "", *DEFAULT_MODELS]:
+        if m and m not in candidates:
+            candidates.append(m)
+
+    errors = []
+    for m in candidates:
+        try:
+            payload = _post_openrouter_with_retry(
                 {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": data_url}},
-                    ],
-                }
-            ],
-            "temperature": 0.1,
-        },
-        timeout=45,
-    )
-    resp.raise_for_status()
-    payload = resp.json()
-    content = payload["choices"][0]["message"]["content"]
-    if isinstance(content, list):
-        content = " ".join(
-            part.get("text", "") for part in content if isinstance(part, dict)
-        )
-    data = _extract_json_object(str(content))
-    return CardExtractResult(**data)
+                    "model": m,
+                    "messages": [{"role": "user", "content": content_parts}],
+                    "temperature": 0.1,
+                },
+                api_key=api_key,
+                max_retries=2,
+            )
+            raw_content = payload["choices"][0]["message"]["content"]
+            if isinstance(raw_content, list):
+                raw_content = " ".join(
+                    part.get("text", "") for part in raw_content if isinstance(part, dict)
+                )
+            data = _extract_json_object(str(raw_content))
+            res = CardExtractResult(**data)
+            res.visual_note = f"[{m}] {res.visual_note}".strip()
+            return res
+        except Exception as e:
+            errors.append(f"{m}: {e}")
+
+    raise RuntimeError("AI 暫時未能回應（多數係免費節點 503），可改用「免 AI 拆解文字」： " + " | ".join(errors))
 
 
 def calculate_decision(
@@ -122,11 +198,7 @@ def calculate_decision(
     era_label = "舊卡 Vintage" if is_vintage else "新卡 Modern"
     alpha = (vintage_alphas if is_vintage else modern_alphas)[grade_tier]
 
-    if grade_tier in ("10+", "10"):
-        anchor_usd = psa10
-    else:
-        anchor_usd = 0.60 * psa9 + 0.30 * psa8 + 0.10 * psa7
-
+    anchor_usd = psa10 if grade_tier in ("10+", "10") else (0.60 * psa9 + 0.30 * psa8 + 0.10 * psa7)
     fee_rate = min(0.99, platform_fee_pct / 100.0)
     net_sale_usd = anchor_usd * alpha * (1.0 - fee_rate)
     total_cost_usd = raw_ask_usd + grade_fee_usd + ship_fee_usd
@@ -167,13 +239,13 @@ st.set_page_config(page_title="大陸評分買入器", page_icon="🃏", layout=
 st.title("🃏 大陸評分買入器")
 
 secret_key = ""
-secret_model = "openrouter/free"
+secret_model = DEFAULT_MODELS[0]
 try:
     secret_key = str(st.secrets.get("OPENROUTER_API_KEY", "") or "")
-    secret_model = str(st.secrets.get("OPENROUTER_MODEL", "openrouter/free") or "openrouter/free")
+    secret_model = str(st.secrets.get("OPENROUTER_MODEL", DEFAULT_MODELS[0]) or DEFAULT_MODELS[0])
 except Exception:
     secret_key = os.getenv("OPENROUTER_API_KEY", "")
-    secret_model = os.getenv("OPENROUTER_MODEL", "openrouter/free")
+    secret_model = os.getenv("OPENROUTER_MODEL", DEFAULT_MODELS[0])
 
 if "extracted" not in st.session_state:
     st.session_state.extracted = CardExtractResult(
@@ -189,31 +261,37 @@ if "extracted" not in st.session_state:
 
 display_curr = st.radio("顯示幣種", ["HKD", "USD", "RMB"], horizontal=True)
 
-with st.expander("📸 1. 影卡相 / 傳截圖（AI 自動填價）", expanded=True):
-    tab_cam, tab_file = st.tabs(["直接開相機影", "從相簿揀圖"])
-    img_source = None
-    with tab_cam:
-        cam_photo = st.camera_input("影低卡牌或報價頁")
-        if cam_photo:
-            img_source = cam_photo
-    with tab_file:
-        uploaded = st.file_uploader("揀 JPG / PNG / WEBP", type=["jpg", "jpeg", "png", "webp"])
-        if uploaded:
-            img_source = uploaded
+with st.expander("🤖 1. AI 智能小助手（貼卡號／PriceCharting 截圖）", expanded=True):
+    assistant_text = st.text_area(
+        "輸入卡號、年份、開價或 PriceCharting 數值",
+        placeholder="例：095/DP-P 2008 JPN, ask $25, PSA10 $600, PSA9 $140, PSA8 $90, PSA7 $65",
+        height=95,
+    )
+    uploaded = st.file_uploader("可選：上載 PriceCharting 截圖（JPG/PNG/WEBP）", type=["jpg", "jpeg", "png", "webp"])
+    img_obj = None
+    if uploaded:
+        img_obj = Image.open(uploaded)
+        st.image(img_obj, use_container_width=True)
 
-    if img_source:
-        img = Image.open(img_source)
-        st.image(img, use_container_width=True)
-        if st.button("🤖 AI 識卡填價", type="primary", use_container_width=True):
-            with st.spinner("辨識中..."):
-                try:
-                    active_key = st.session_state.get("custom_or_key", secret_key).strip()
-                    active_model = st.session_state.get("custom_or_model", secret_model).strip()
-                    res = extract_card_from_image(img, active_key, active_model)
-                    st.session_state.extracted = res
-                    st.success("完成！已自動填入下面欄位。")
-                except Exception as e:
-                    st.error(f"辨識失敗：{e}")
+    b1, b2 = st.columns(2)
+    run_ai = b1.button("✨ AI 解析並填入", type="primary", use_container_width=True)
+    run_local = b2.button("⚡ 免 AI 拆解文字", use_container_width=True)
+
+    if run_ai:
+        with st.spinner("小助手分析中..."):
+            try:
+                active_key = st.session_state.get("custom_or_key", secret_key).strip()
+                active_model = st.session_state.get("custom_or_model", secret_model).strip()
+                st.session_state.extracted = assistant_extract(
+                    assistant_text, img_obj, active_key, active_model, st.session_state.extracted
+                )
+                st.success("已更新下面欄位與建議。")
+            except Exception as e:
+                st.error(str(e))
+
+    if run_local:
+        st.session_state.extracted = parse_text_fallback(assistant_text, st.session_state.extracted)
+        st.info("已用免 AI 規則拆解文字，請核對下面數值。")
 
 ext: CardExtractResult = st.session_state.extracted
 st.subheader("2. 核對與揀選品相")
@@ -240,7 +318,7 @@ psa8 = p3.number_input("PSA 8 (USD)", value=float(ext.psa8_usd), step=1.0)
 psa7 = p4.number_input("PSA 7 (USD)", value=float(ext.psa7_usd), step=1.0)
 
 if ext.visual_note:
-    st.caption(f"AI 備註：{ext.visual_note}")
+    st.caption(f"小助手備註：{ext.visual_note}")
 
 with st.expander("⚙️ 進階設定（匯率 / 收費 / 折讓係數 α / OpenRouter）", expanded=False):
     st.session_state.custom_or_key = st.text_input(
@@ -312,3 +390,10 @@ r4.metric(
     delta=f"成本 {fmt_money(decision['total_cost_usd'], display_curr, fx_hkd, fx_rmb)}",
     delta_color="off",
 )
+
+if raw_ask > decision["max_buy_usd"]:
+    diff_usd = raw_ask - decision["max_buy_usd"]
+    st.warning(
+        f"小助手建議：現時開價高出目標上限約 {fmt_money(diff_usd, display_curr, fx_hkd, fx_rmb)}，"
+        f"想達 {target_roi:.0f}% ROI 建議還價至 {fmt_money(decision['max_buy_usd'], display_curr, fx_hkd, fx_rmb)} 或以下。"
+    )
