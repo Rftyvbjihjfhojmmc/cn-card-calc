@@ -1,32 +1,51 @@
 import os
+import io
 import json
-from typing import Optional
+import base64
+import requests
 import streamlit as st
 from PIL import Image
 from pydantic import BaseModel, Field
 
-# ------------------------------------------------------------
-# 1. 結構化輸出 Schema (AI 睇圖後強制回傳呢個 JSON 格式)
-# ------------------------------------------------------------
+
 class CardExtractResult(BaseModel):
-    card_name: str = Field(description="卡牌名稱與編號，例如 Pikachu 095/DP-P")
-    card_year: int = Field(description="發行年份，例如 2008 或 2024")
-    language: str = Field(default="JPN", description="語言，如 JPN / ENG")
-    raw_ask_usd: float = Field(default=0.0, description="截圖見到嘅賣家開價或裸卡價 (USD)")
-    psa10_usd: float = Field(default=0.0, description="PSA 10 參考價 (USD)")
-    psa9_usd: float = Field(default=0.0, description="PSA 9 參考價 (USD)")
-    psa8_usd: float = Field(default=0.0, description="PSA 8 參考價 (USD)")
-    psa7_usd: float = Field(default=0.0, description="PSA 7 參考價 (USD)")
-    suggested_tier: str = Field(default="10", description="初步建議檔位: 10+ | 10 | below_10")
-    visual_note: str = Field(default="", description="一句簡短品相/視覺觀察備註")
+    card_name: str = Field(default="UNKNOWN")
+    card_year: int = Field(default=2020)
+    language: str = Field(default="JPN")
+    raw_ask_usd: float = Field(default=0.0)
+    psa10_usd: float = Field(default=0.0)
+    psa9_usd: float = Field(default=0.0)
+    psa8_usd: float = Field(default=0.0)
+    psa7_usd: float = Field(default=0.0)
+    suggested_tier: str = Field(default="10")
+    visual_note: str = Field(default="")
 
 
-# ------------------------------------------------------------
-# 2. AI 視覺抽取函數 (支援真實 Gemini API / 無 Key 自動 Mock)
-# ------------------------------------------------------------
-def extract_card_from_image(image: Image.Image, api_key: str) -> CardExtractResult:
+def _image_to_data_url(image: Image.Image) -> str:
+    img = image.convert("RGB")
+    img.thumbnail((1280, 1280))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    return f"data:image/jpeg;base64,{b64}"
+
+
+def _extract_json_object(text: str) -> dict:
+    text = text.strip()
+    if text.startswith("```"):
+        lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
+        text = "\n".join(lines).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        text = text[start : end + 1]
+    return json.loads(text)
+
+
+def extract_card_from_image(
+    image: Image.Image, api_key: str, model: str
+) -> CardExtractResult:
     if not api_key:
-        # Mock 示範模式：未填 API Key 時都畀你試晒成個流程
         return CardExtractResult(
             card_name="PIKACHU 095/DP-P (示範)",
             card_year=2008,
@@ -37,37 +56,58 @@ def extract_card_from_image(image: Image.Image, api_key: str) -> CardExtractResu
             psa8_usd=90.0,
             psa7_usd=65.0,
             suggested_tier="10",
-            visual_note="示範模式：填寫側邊欄 GEMINI_API_KEY 即可啟動真實睇圖抽取。",
+            visual_note="未填 OPENROUTER_API_KEY，現為示範數值。",
         )
 
-    from google import genai
-    from google.genai import types
-
-    client = genai.Client(api_key=api_key)
+    data_url = _image_to_data_url(image)
     prompt = (
-        "請分析呢張卡牌相片或報價截圖，盡量抽出以下欄位（金額統一換算為 USD；"
-        "如截圖無該級別價錢請填 0）：卡名與編號、發行年份、語言、裸卡開價、"
-        "PSA 10 / 9 / 8 / 7 價格、初步品相建議（'10+'、'10' 或 'below_10'）及一句簡短備註。"
+        "分析呢張卡牌相片或報價截圖，只回傳 JSON（唔好加額外解釋），包含以下欄位："
+        "card_name (字串), card_year (整數), language (JPN/ENG/OTHER), "
+        "raw_ask_usd (數值), psa10_usd (數值), psa9_usd (數值), psa8_usd (數值), psa7_usd (數值), "
+        "suggested_tier ('10+' 或 '10' 或 'below_10'), visual_note (一句簡短備註)。"
+        "搵唔到嘅價格填 0。"
     )
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[prompt, image],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=CardExtractResult,
-        ),
+    resp = requests.post(
+        "https://openrouter.ai/api/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://share.streamlit.io",
+            "X-Title": "cn-card-calc",
+        },
+        json={
+            "model": model or "openrouter/free",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }
+            ],
+            "temperature": 0.1,
+        },
+        timeout=45,
     )
-    data = json.loads(response.text)
+    resp.raise_for_status()
+    payload = resp.json()
+    content = payload["choices"][0]["message"]["content"]
+    if isinstance(content, list):
+        content = " ".join(
+            part.get("text", "") for part in content if isinstance(part, dict)
+        )
+    data = _extract_json_object(str(content))
     return CardExtractResult(**data)
 
 
-# ------------------------------------------------------------
-# 3. 核心決策計算 (舊卡 vs 新卡分層折讓 + 多幣種)
-# ------------------------------------------------------------
 def calculate_decision(
     raw_ask_usd: float,
-    psa10: float, psa9: float, psa8: float, psa7: float,
+    psa10: float,
+    psa9: float,
+    psa8: float,
+    psa7: float,
     card_year: int,
     grade_tier: str,
     vintage_cutoff_year: int,
@@ -80,8 +120,7 @@ def calculate_decision(
 ) -> dict:
     is_vintage = card_year <= vintage_cutoff_year
     era_label = "舊卡 Vintage" if is_vintage else "新卡 Modern"
-    alphas = vintage_alphas if is_vintage else modern_alphas
-    alpha = alphas[grade_tier]
+    alpha = (vintage_alphas if is_vintage else modern_alphas)[grade_tier]
 
     if grade_tier in ("10+", "10"):
         anchor_usd = psa10
@@ -98,23 +137,21 @@ def calculate_decision(
     max_buy_usd = max(0.0, max_total_cost - grade_fee_usd - ship_fee_usd)
 
     if roi_pct >= target_roi_pct:
-        signal, color = "🟢 值得買（達標）", "green"
+        signal = "🟢 值得買（達標）"
     elif roi_pct >= 15.0:
-        signal, color = "🟡 可還價（未達目標）", "orange"
+        signal = "🟡 可還價（未達目標）"
     else:
-        signal, color = "🔴 建議放棄（空間不足）", "red"
+        signal = "🔴 建議放棄（空間不足）"
 
     return {
         "era": era_label,
         "alpha": alpha,
-        "anchor_usd": anchor_usd,
         "net_sale_usd": net_sale_usd,
         "total_cost_usd": total_cost_usd,
         "profit_usd": profit_usd,
         "roi_pct": roi_pct,
         "max_buy_usd": max_buy_usd,
         "signal": signal,
-        "color": color,
     }
 
 
@@ -126,17 +163,21 @@ def fmt_money(usd_val: float, curr: str, fx_hkd: float, fx_rmb: float) -> str:
     return f"${usd_val:,.2f}"
 
 
-# ------------------------------------------------------------
-# 4. Streamlit 介面
-# ------------------------------------------------------------
-st.set_page_config(page_title="大陸評分 AI 識卡買入器", page_icon="🃏", layout="wide")
-st.title("🃏 大陸評分 AI 識卡買入器")
-st.caption("上傳卡相 / 報價截圖 → 結構化抽取 → 自動套用舊卡／新卡折讓係數計出 ROI 與最高出價")
+st.set_page_config(page_title="大陸評分買入器", page_icon="🃏", layout="centered")
+st.title("🃏 大陸評分買入器")
 
-# 初始化 session_state
+secret_key = ""
+secret_model = "openrouter/free"
+try:
+    secret_key = str(st.secrets.get("OPENROUTER_API_KEY", "") or "")
+    secret_model = str(st.secrets.get("OPENROUTER_MODEL", "openrouter/free") or "openrouter/free")
+except Exception:
+    secret_key = os.getenv("OPENROUTER_API_KEY", "")
+    secret_model = os.getenv("OPENROUTER_MODEL", "openrouter/free")
+
 if "extracted" not in st.session_state:
     st.session_state.extracted = CardExtractResult(
-        card_name="尚未上傳（可先用右邊手動微調）",
+        card_name="PIKACHU 095/DP-P",
         card_year=2008,
         raw_ask_usd=25.0,
         psa10_usd=600.0,
@@ -146,110 +187,128 @@ if "extracted" not in st.session_state:
         suggested_tier="10",
     )
 
-# 側邊欄：全域參數
-with st.sidebar:
-    st.header("⚙️ 全域設定")
-    api_key = st.text_input(
-        "GEMINI_API_KEY（留空用示範模式）",
-        value=os.getenv("GEMINI_API_KEY", ""),
+display_curr = st.radio("顯示幣種", ["HKD", "USD", "RMB"], horizontal=True)
+
+with st.expander("📸 1. 影卡相 / 傳截圖（AI 自動填價）", expanded=True):
+    tab_cam, tab_file = st.tabs(["直接開相機影", "從相簿揀圖"])
+    img_source = None
+    with tab_cam:
+        cam_photo = st.camera_input("影低卡牌或報價頁")
+        if cam_photo:
+            img_source = cam_photo
+    with tab_file:
+        uploaded = st.file_uploader("揀 JPG / PNG / WEBP", type=["jpg", "jpeg", "png", "webp"])
+        if uploaded:
+            img_source = uploaded
+
+    if img_source:
+        img = Image.open(img_source)
+        st.image(img, use_container_width=True)
+        if st.button("🤖 AI 識卡填價", type="primary", use_container_width=True):
+            with st.spinner("辨識中..."):
+                try:
+                    active_key = st.session_state.get("custom_or_key", secret_key).strip()
+                    active_model = st.session_state.get("custom_or_model", secret_model).strip()
+                    res = extract_card_from_image(img, active_key, active_model)
+                    st.session_state.extracted = res
+                    st.success("完成！已自動填入下面欄位。")
+                except Exception as e:
+                    st.error(f"辨識失敗：{e}")
+
+ext: CardExtractResult = st.session_state.extracted
+st.subheader("2. 核對與揀選品相")
+
+tier_map = {"大陸 10+": "10+", "大陸 10": "10", "畀唔到 10 分": "below_10"}
+default_idx = (
+    ["10+", "10", "below_10"].index(ext.suggested_tier)
+    if ext.suggested_tier in ("10+", "10", "below_10")
+    else 1
+)
+tier_label = st.radio("最終品相判斷", list(tier_map.keys()), index=default_idx, horizontal=True)
+grade_tier = tier_map[tier_label]
+
+card_name = st.text_input("卡名 / 編號", value=ext.card_name)
+c1, c2 = st.columns(2)
+card_year = c1.number_input("發行年份", value=int(ext.card_year), step=1)
+raw_ask = c2.number_input("賣家開價 (USD)", value=float(ext.raw_ask_usd), step=0.5)
+
+p1, p2 = st.columns(2)
+psa10 = p1.number_input("PSA 10 (USD)", value=float(ext.psa10_usd), step=1.0)
+psa9 = p2.number_input("PSA 9 (USD)", value=float(ext.psa9_usd), step=1.0)
+p3, p4 = st.columns(2)
+psa8 = p3.number_input("PSA 8 (USD)", value=float(ext.psa8_usd), step=1.0)
+psa7 = p4.number_input("PSA 7 (USD)", value=float(ext.psa7_usd), step=1.0)
+
+if ext.visual_note:
+    st.caption(f"AI 備註：{ext.visual_note}")
+
+with st.expander("⚙️ 進階設定（匯率 / 收費 / 折讓係數 α / OpenRouter）", expanded=False):
+    st.session_state.custom_or_key = st.text_input(
+        "OPENROUTER_API_KEY（可選填，優先用 Secrets）",
+        value=secret_key,
         type="password",
     )
-    display_curr = st.radio("顯示幣種", ["USD", "HKD", "RMB"], horizontal=True)
-    c1, c2 = st.columns(2)
-    fx_hkd = c1.number_input("HKD / USD", value=7.78, step=0.01)
-    fx_rmb = c2.number_input("RMB / USD", value=7.25, step=0.01)
+    st.session_state.custom_or_model = st.text_input(
+        "OpenRouter Model",
+        value=secret_model,
+    )
+    f1, f2 = st.columns(2)
+    fx_hkd = f1.number_input("HKD / USD", value=7.78, step=0.01)
+    fx_rmb = f2.number_input("RMB / USD", value=7.25, step=0.01)
 
-    st.divider()
-    vintage_cutoff = st.number_input("舊卡年份分界（≤ 呢年當舊卡）", value=2016, step=1)
+    vintage_cutoff = st.number_input("舊卡年份分界（≤ 當舊卡）", value=2016, step=1)
     target_roi = st.number_input("目標 ROI (%)", value=35.0, step=1.0)
-    grade_fee = st.number_input("大陸評分費 (USD)", value=8.0, step=0.5)
-    ship_fee = st.number_input("運費攤分 (USD)", value=2.0, step=0.5)
-    plat_fee = st.number_input("平台手續費 (%)", value=13.0, step=0.5)
+    g1, g2, g3 = st.columns(3)
+    grade_fee = g1.number_input("評分費 (USD)", value=8.0, step=0.5)
+    ship_fee = g2.number_input("運費 (USD)", value=2.0, step=0.5)
+    plat_fee = g3.number_input("平台費 (%)", value=13.0, step=0.5)
 
-    st.subheader("舊卡折讓係數 α")
-    v1, v2, v3 = st.columns(3)
+    st.caption("舊卡 α（預設 0.25 / 0.18 / 0.12）")
+    va1, va2, va3 = st.columns(3)
     vintage_alphas = {
-        "10+": v1.number_input("舊 10+", value=0.25, step=0.01),
-        "10": v2.number_input("舊 10", value=0.18, step=0.01),
-        "below_10": v3.number_input("舊 <10", value=0.12, step=0.01),
+        "10+": va1.number_input("舊10+", value=0.25, step=0.01),
+        "10": va2.number_input("舊10", value=0.18, step=0.01),
+        "below_10": va3.number_input("舊<10", value=0.12, step=0.01),
     }
 
-    st.subheader("新卡折讓係數 α")
-    m1, m2, m3 = st.columns(3)
+    st.caption("新卡 α（預設 0.60 / 0.45 / 0.30）")
+    ma1, ma2, ma3 = st.columns(3)
     modern_alphas = {
-        "10+": m1.number_input("新 10+", value=0.60, step=0.01),
-        "10": m2.number_input("新 10", value=0.45, step=0.01),
-        "below_10": m3.number_input("新 <10", value=0.30, step=0.01),
+        "10+": ma1.number_input("新10+", value=0.60, step=0.01),
+        "10": ma2.number_input("新10", value=0.45, step=0.01),
+        "below_10": ma3.number_input("新<10", value=0.30, step=0.01),
     }
 
-# 主畫面：左右雙欄
-left, right = st.columns([1, 1.2], gap="large")
+decision = calculate_decision(
+    raw_ask_usd=raw_ask,
+    psa10=psa10,
+    psa9=psa9,
+    psa8=psa8,
+    psa7=psa7,
+    card_year=card_year,
+    grade_tier=grade_tier,
+    vintage_cutoff_year=vintage_cutoff,
+    target_roi_pct=target_roi,
+    grade_fee_usd=grade_fee,
+    ship_fee_usd=ship_fee,
+    platform_fee_pct=plat_fee,
+    vintage_alphas=vintage_alphas,
+    modern_alphas=modern_alphas,
+)
 
-with left:
-    st.subheader("1. 上傳卡相或報價截圖")
-    uploaded = st.file_uploader("支援 JPG / PNG / WEBP", type=["jpg", "jpeg", "png", "webp"])
-    if uploaded:
-        img = Image.open(uploaded)
-        st.image(img, use_container_width=True)
-        if st.button("🤖 AI 自動抽取欄位", type="primary", use_container_width=True):
-            with st.spinner("正在辨識卡片與價格..."):
-                try:
-                    res = extract_card_from_image(img, api_key.strip())
-                    st.session_state.extracted = res
-                    st.success("抽取完成！請喺右邊核對後拍板。")
-                except Exception as e:
-                    st.error(f"抽取失敗：{e}")
-    else:
-        st.info("未上傳圖片亦可直接喺右邊調校數值測試計算。")
+st.divider()
+st.subheader(decision["signal"])
+st.caption(f"{decision['era']} · 套用 α = {decision['alpha']:.2f}")
 
-with right:
-    st.subheader("2. 核對資料與揀選品相檔位")
-    ext: CardExtractResult = st.session_state.extracted
+r1, r2 = st.columns(2)
+r1.metric("預期 ROI", f"{decision['roi_pct']:.1f}%")
+r2.metric("最高建議出價", fmt_money(decision["max_buy_usd"], display_curr, fx_hkd, fx_rmb))
 
-    card_name = st.text_input("卡名 / 編號", value=ext.card_name)
-    r1, r2 = st.columns(2)
-    card_year = r1.number_input("發行年份", value=int(ext.card_year), step=1)
-    raw_ask = r2.number_input("賣家開價 / 裸卡價 (USD)", value=float(ext.raw_ask_usd), step=0.5)
-
-    p1, p2, p3, p4 = st.columns(4)
-    psa10 = p1.number_input("PSA 10", value=float(ext.psa10_usd), step=1.0)
-    psa9 = p2.number_input("PSA 9", value=float(ext.psa9_usd), step=1.0)
-    psa8 = p3.number_input("PSA 8", value=float(ext.psa8_usd), step=1.0)
-    psa7 = p4.number_input("PSA 7", value=float(ext.psa7_usd), step=1.0)
-
-    tier_map = {"大陸 10+": "10+", "大陸 10": "10", "畀唔到 10 分": "below_10"}
-    default_idx = ["10+", "10", "below_10"].index(ext.suggested_tier) if ext.suggested_tier in ("10+", "10", "below_10") else 1
-    tier_label = st.radio("你判斷嘅最終品相", list(tier_map.keys()), index=default_idx, horizontal=True)
-    grade_tier = tier_map[tier_label]
-
-    if ext.visual_note:
-        st.caption(f"AI 備註：{ext.visual_note}")
-
-    st.divider()
-    decision = calculate_decision(
-        raw_ask_usd=raw_ask,
-        psa10=psa10, psa9=psa9, psa8=psa8, psa7=psa7,
-        card_year=card_year,
-        grade_tier=grade_tier,
-        vintage_cutoff_year=vintage_cutoff,
-        target_roi_pct=target_roi,
-        grade_fee_usd=grade_fee,
-        ship_fee_usd=ship_fee,
-        platform_fee_pct=plat_fee,
-        vintage_alphas=vintage_alphas,
-        modern_alphas=modern_alphas,
-    )
-
-    st.markdown(f"### {decision['signal']}")
-    st.caption(f"自動判斷：**{decision['era']}** · 套用折讓係數 **α = {decision['alpha']:.2f}**")
-
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("預期 ROI", f"{decision['roi_pct']:.1f}%")
-    k2.metric("最高建議出價", fmt_money(decision["max_buy_usd"], display_curr, fx_hkd, fx_rmb))
-    k3.metric("折讓後淨賣出價", fmt_money(decision["net_sale_usd"], display_curr, fx_hkd, fx_rmb))
-    k4.metric(
-        "預期利潤",
-        fmt_money(decision["profit_usd"], display_curr, fx_hkd, fx_rmb),
-        delta=f"成本 {fmt_money(decision['total_cost_usd'], display_curr, fx_hkd, fx_rmb)}",
-        delta_color="off",
-    )
+r3, r4 = st.columns(2)
+r3.metric("折讓後淨賣出價", fmt_money(decision["net_sale_usd"], display_curr, fx_hkd, fx_rmb))
+r4.metric(
+    "預期利潤",
+    fmt_money(decision["profit_usd"], display_curr, fx_hkd, fx_rmb),
+    delta=f"成本 {fmt_money(decision['total_cost_usd'], display_curr, fx_hkd, fx_rmb)}",
+    delta_color="off",
+)
